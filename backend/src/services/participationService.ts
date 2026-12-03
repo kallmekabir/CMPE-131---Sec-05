@@ -1,153 +1,77 @@
-import type { AuthContext } from '../domain/auth';
-import { decideJoin } from '../domain/capacity';
-import {
-  isEventOpen,
-  toApiStatus,
-  type ApiParticipationStatus,
-  type EventCard,
-} from '../domain/event';
-import { conflict, eventFull, eventUnavailable, notFound } from '../errors/AppError';
-import { EventRepository } from '../repositories/eventRepository';
-import {
-  joinedCountIn,
-  promoteWaitlist,
-  waitlistPositionIn,
-  type ParticipationRepository,
-} from '../repositories/participationRepository';
-import type { EventService } from './eventService';
-
-export interface ParticipationResult {
-  eventId: string;
-  status: ApiParticipationStatus;
-  waitlistPosition: number | null;
-  joinedCount: number;
-  alreadyApplied: boolean;
-  nextEvent?: EventCard | null;
-}
+import type { CampusEvent, ParticipationAction, ParticipationResult } from '../../../shared/contracts.js'
+import { HttpError } from '../api/httpError.js'
+import { EventRepository, eventPageSize } from '../data/eventRepository.js'
+import { ParticipationRepository } from '../data/participationRepository.js'
+import { isEventAvailable } from './eventValidation.js'
 
 export class ParticipationService {
-  constructor(
-    private readonly events: EventRepository,
-    private readonly participations: ParticipationRepository,
-    private readonly eventService: EventService,
-    private readonly now: () => Date = () => new Date(),
-  ) {}
+  constructor(private readonly events: EventRepository, private readonly participation: ParticipationRepository) {}
 
-  async join(auth: AuthContext, eventId: string): Promise<ParticipationResult> {
-    const result = await this.events.transaction(async (tx) => {
-      const event = await EventRepository.lock(tx, eventId);
-      if (!event || event.deletedAt) throw notFound('Event');
-      if (!isEventOpen(event, this.now())) throw eventUnavailable();
-
-      const existing = await tx.participation.findUnique({
-        where: { userId_eventId: { userId: auth.userId, eventId } },
-      });
-      const joinedCount = await joinedCountIn(tx, eventId);
-      const decision = decideJoin({
-        existing: existing?.status ?? null,
-        capacity: event.capacity,
-        joinedCount,
-        waitlistEnabled: event.waitlistEnabled,
-      });
-
-      switch (decision.action) {
-        case 'return-existing': {
-          const position =
-            decision.status === 'WAITLISTED' && existing
-              ? await waitlistPositionIn(tx, eventId, existing)
-              : null;
-          return this.result(eventId, decision.status, position, joinedCount, true);
-        }
-        case 'join': {
-          await tx.participation.upsert({
-            where: { userId_eventId: { userId: auth.userId, eventId } },
-            create: { userId: auth.userId, eventId, status: 'JOINED' },
-            update: { status: 'JOINED', queuedAt: null },
-          });
-          return this.result(eventId, 'JOINED', null, joinedCount + 1, false);
-        }
-        case 'waitlist': {
-          const row = await tx.participation.upsert({
-            where: { userId_eventId: { userId: auth.userId, eventId } },
-            create: { userId: auth.userId, eventId, status: 'WAITLISTED', queuedAt: new Date() },
-            update: { status: 'WAITLISTED', queuedAt: new Date() },
-          });
-          const position = await waitlistPositionIn(tx, eventId, row);
-          return this.result(eventId, 'WAITLISTED', position, joinedCount, false);
-        }
-        case 'full':
-          throw eventFull();
-      }
-    });
-    return { ...result, nextEvent: await this.eventService.nextEligible(auth.userId, eventId) };
+  get(eventId: string, userId: string) {
+    this.findEvent(eventId)
+    return this.participation.find(eventId, userId)
   }
 
-  async leave(auth: AuthContext, eventId: string): Promise<ParticipationResult> {
-    return this.events.transaction(async (tx) => {
-      const event = await EventRepository.lock(tx, eventId);
-      if (!event || event.deletedAt) throw notFound('Event');
-      const existing = await tx.participation.findUnique({
-        where: { userId_eventId: { userId: auth.userId, eventId } },
-      });
-      if (!existing) throw notFound('Participation');
-      if (existing.status === 'LEFT') {
-        return this.result(eventId, 'LEFT', null, await joinedCountIn(tx, eventId), true);
-      }
-      if (existing.status === 'PASSED') throw conflict('You are not participating in this event.');
-
-      await tx.participation.update({
-        where: { id: existing.id },
-        data: { status: 'LEFT', queuedAt: null },
-      });
-      if (existing.status === 'JOINED') await promoteWaitlist(tx, event);
-      return this.result(eventId, 'LEFT', null, await joinedCountIn(tx, eventId), false);
-    });
+  forEvent(event: CampusEvent, userId: string) {
+    return { ...event, participation: this.participation.find(event.eventId, userId) }
   }
 
-  async pass(auth: AuthContext, eventId: string): Promise<ParticipationResult> {
-    const result = await this.events.transaction(async (tx) => {
-      const event = await EventRepository.lock(tx, eventId);
-      if (!event || event.deletedAt) throw notFound('Event');
-      if (!isEventOpen(event, this.now())) throw eventUnavailable();
-      const existing = await tx.participation.findUnique({
-        where: { userId_eventId: { userId: auth.userId, eventId } },
-      });
-      const joinedCount = await joinedCountIn(tx, eventId);
-      if (existing?.status === 'PASSED') {
-        return this.result(eventId, 'PASSED', null, joinedCount, true);
-      }
-      if (existing?.status === 'JOINED' || existing?.status === 'WAITLISTED') {
-        throw conflict('Leave this event before passing on it.');
-      }
-      await tx.participation.upsert({
-        where: { userId_eventId: { userId: auth.userId, eventId } },
-        create: { userId: auth.userId, eventId, status: 'PASSED' },
-        update: { status: 'PASSED', queuedAt: null },
-      });
-      return this.result(eventId, 'PASSED', null, joinedCount, false);
-    });
-    return { ...result, nextEvent: await this.eventService.nextEligible(auth.userId, eventId) };
-  }
-
-  async status(auth: AuthContext, eventId: string) {
-    const card = await this.eventService.get(auth, eventId);
+  list(userId: string, page: number) {
+    const events = this.events.listParticipating(userId, eventPageSize + 1, (page - 1) * eventPageSize)
     return {
-      eventId,
-      status: card.viewerStatus,
-      waitlistPosition: card.waitlistPosition,
-      joinedCount: card.joinedCount,
-      capacity: card.capacity,
-      waitlistEnabled: card.waitlistEnabled,
-    };
+      data: events.slice(0, eventPageSize).map(event => this.forEvent(event, userId)),
+      pagination: { page, hasNext: events.length > eventPageSize },
+    }
   }
 
-  private result(
-    eventId: string,
-    status: 'JOINED' | 'WAITLISTED' | 'PASSED' | 'LEFT',
-    waitlistPosition: number | null,
-    joinedCount: number,
-    alreadyApplied: boolean,
-  ): ParticipationResult {
-    return { eventId, status: toApiStatus(status), waitlistPosition, joinedCount, alreadyApplied };
+  private findEvent(eventId: string) {
+    const event = this.events.find(eventId)
+    if (!event) throw new HttpError(404, 'EVENT_NOT_FOUND', 'This event is no longer available.')
+    return event
+  }
+
+  // Called within the same write transaction as the capacity change or departure.
+  promoteWaiting(event: CampusEvent, now: string) {
+    if (!event.waitlistedCount || !isEventAvailable(event, now)) return
+    const availableSpots = event.capacity === null ? -1 : Math.max(0, event.capacity - event.joinedCount)
+    if (availableSpots !== 0) this.participation.promote(event.eventId, availableSpots, now)
+  }
+
+  act(action: ParticipationAction, eventId: string, userId: string): ParticipationResult {
+    return this.events.write(() => {
+      const event = this.findEvent(eventId)
+      const current = this.participation.find(eventId, userId)
+      const now = new Date().toISOString()
+
+      if (action === 'leave') {
+        if (current.status === 'left') return { ...current, outcome: 'LEFT' }
+        if (current.status !== 'joined' && current.status !== 'waitlisted') {
+          throw new HttpError(409, 'NOT_PARTICIPATING', 'Join the event or its waitlist before leaving.')
+        }
+        const left = this.participation.save(eventId, userId, 'left', now)
+        if (current.status === 'joined') this.promoteWaiting({ ...event, joinedCount: event.joinedCount - 1 }, now)
+        return { ...left, outcome: 'LEFT' }
+      }
+
+      if (!isEventAvailable(event, now)) {
+        throw new HttpError(409, 'EVENT_UNAVAILABLE', 'This event is postponed or has ended.')
+      }
+
+      if (action === 'pass') {
+        if (current.status === 'joined' || current.status === 'waitlisted') {
+          throw new HttpError(409, 'LEAVE_REQUIRED', 'Use Leave event to give up your spot or waitlist position.')
+        }
+        const passed = current.status === 'passed' ? current : this.participation.save(eventId, userId, 'passed', now)
+        return { ...passed, outcome: 'PASSED' }
+      }
+
+      if (current.status === 'joined') return { ...current, outcome: 'ALREADY_JOINED' }
+      if (current.status === 'waitlisted') return { ...current, outcome: 'WAITLISTED' }
+      if (event.capacity === null || event.joinedCount < event.capacity) {
+        return { ...this.participation.save(eventId, userId, 'joined', now), outcome: 'JOINED' }
+      }
+      if (!event.waitlistEnabled) throw new HttpError(409, 'FULL', 'This event is full and its waitlist is closed.')
+      return { ...this.participation.save(eventId, userId, 'waitlisted', now), outcome: 'WAITLISTED' }
+    })
   }
 }
